@@ -9,9 +9,9 @@ import re
 from dataclasses import dataclass
 
 import telebot
-from telebot import types
+from telebot import apihelper, types
 
-from config import BOT_TOKEN, DB_PATH, check_config
+from config import BOT_TOKEN, DB_PATH, TELEGRAM_PROXY, check_config
 from countries import CountryError, resolve_country
 from current_api import CurrencyApiError, convert_currency, from_per_to_rate
 from database import (
@@ -31,8 +31,28 @@ from database import (
 )
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 db = connect(DB_PATH)
+
+
+def _safe_answer(call: types.CallbackQuery, text: str | None = None) -> None:
+    try:
+        bot.answer_callback_query(call.id, text=text)
+    except Exception as exc:
+        logger.warning("answer_callback_query: %s", exc)
+
+
+def _handle_callback_error(call: types.CallbackQuery, exc: Exception) -> None:
+    logger.exception("callback %s: %s", getattr(call, "data", None), exc)
+    _safe_answer(call, "Ошибка, см. лог бота")
+    try:
+        bot.send_message(
+            call.message.chat.id,
+            f"⚠️ Не удалось обработать нажатие. Попробуйте /start или /newtrip.\n<i>{exc}</i>",
+        )
+    except Exception:
+        pass
 
 
 @dataclass
@@ -182,32 +202,40 @@ def show_trip_list(chat_id: int, user_id: int) -> None:
 
 @bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("menu:"))
 def on_menu(call: types.CallbackQuery) -> None:
-    uid = call.from_user.id
-    chat = call.message.chat.id
-    action = call.data.split(":", 1)[1]
-    bot.answer_callback_query(call.id)
-    if action == "new":
-        start_new_trip(chat, uid)
-    elif action == "trips":
-        show_trip_list(chat, uid)
-    elif action == "balance":
-        trip = get_active_trip(db, uid)
-        text = balance_text(trip) if trip else "Нет путешествий."
-        bot.send_message(chat, text, reply_markup=main_menu())
-    elif action == "history":
-        trip = get_active_trip(db, uid)
-        text = history_text(trip) if trip else "Нет путешествий."
-        bot.send_message(chat, text, reply_markup=main_menu())
-    elif action == "rate":
-        trip = get_active_trip(db, uid)
-        if not trip:
-            bot.send_message(chat, "Сначала создайте путешествие.")
-            return
-        wizards[uid] = Wizard(step="setrate")
-        bot.send_message(
-            chat,
-            f"Курс ({trip['from_currency']} за 1 {trip['to_currency']}):",
-        )
+    _safe_answer(call)
+    if not call.message:
+        return
+    try:
+        uid = call.from_user.id
+        chat = call.message.chat.id
+        action = call.data.split(":", 1)[1]
+        logger.info("menu:%s user=%s", action, uid)
+        if action == "new":
+            start_new_trip(chat, uid)
+        elif action == "trips":
+            show_trip_list(chat, uid)
+        elif action == "balance":
+            trip = get_active_trip(db, uid)
+            text = balance_text(trip) if trip else "Нет путешествий."
+            bot.send_message(chat, text, reply_markup=main_menu())
+        elif action == "history":
+            trip = get_active_trip(db, uid)
+            text = history_text(trip) if trip else "Нет путешествий."
+            bot.send_message(chat, text, reply_markup=main_menu())
+        elif action == "rate":
+            trip = get_active_trip(db, uid)
+            if not trip:
+                bot.send_message(chat, "Сначала создайте путешествие.")
+                return
+            wizards[uid] = Wizard(step="setrate")
+            bot.send_message(
+                chat,
+                f"Курс ({trip['from_currency']} за 1 {trip['to_currency']}):",
+            )
+        else:
+            bot.send_message(chat, "Неизвестный пункт меню. /start")
+    except Exception as exc:
+        _handle_callback_error(call, exc)
 
 
 @bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("trip:"))
@@ -408,8 +436,16 @@ def _parse_amount(text: str) -> float:
 def main() -> None:
     check_config()
     init_db(db)
+    if TELEGRAM_PROXY:
+        apihelper.proxy = {"http": TELEGRAM_PROXY, "https": TELEGRAM_PROXY}
+        logging.info("Telegram proxy: %s", TELEGRAM_PROXY)
+    bot.remove_webhook()
     logging.info("Бот запущен, БД %s", DB_PATH)
-    bot.infinity_polling(skip_pending=True)
+    bot.infinity_polling(
+        skip_pending=True,
+        allowed_updates=["message", "callback_query"],
+        logger_level=logging.INFO,
+    )
 
 
 if __name__ == "__main__":
