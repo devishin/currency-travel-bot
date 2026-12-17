@@ -13,7 +13,7 @@ from telebot import apihelper, types
 
 from config import BOT_TOKEN, DB_PATH, TELEGRAM_PROXY, check_config
 from countries import CountryError, resolve_country
-from current_api import CurrencyApiError, convert_currency, from_per_to_rate
+from current_api import CurrencyApiError, from_per_to_rate
 from database import (
     add_expense,
     clear_rate_override,
@@ -357,10 +357,9 @@ def handle_wizard(message: types.Message, w: Wizard, text: str) -> None:
             return
         if w.step == "budget":
             amount_from = _parse_amount(text)
-            conv = convert_currency(amount_from, w.from_currency, w.to_currency)
-            amount_to = float(conv.get("result", 0))
-            if amount_to <= 0:
-                raise CurrencyApiError("Не удалось конвертировать бюджет")
+            if w.from_per_to <= 0:
+                raise ValueError("Курс должен быть положительным")
+            amount_to = amount_from / w.from_per_to
             title = f"{w.from_country} → {w.to_country}"
             tid = create_trip(
                 db,
@@ -379,7 +378,7 @@ def handle_wizard(message: types.Message, w: Wizard, text: str) -> None:
             bot.send_message(
                 chat,
                 f"Путешествие #{tid} создано.\n"
-                f"{_fmt(amount_from)} {w.from_currency} ≈ {_fmt(amount_to)} {w.to_currency}\n\n"
+                f"{_fmt(amount_from)} {w.from_currency} = {_fmt(amount_to)} {w.to_currency}\n\n"
                 + balance_text(trip),
                 reply_markup=main_menu(),
             )
@@ -404,11 +403,8 @@ def handle_amount_message(message: types.Message, text: str) -> None:
         return
     try:
         amount_to = _parse_amount(text)
-        conv = convert_currency(amount_to, trip["to_currency"], trip["from_currency"])
-        amount_from = float(conv.get("result", 0))
         fpt = effective_from_per_to(trip)
-        amount_from_alt = amount_to * fpt
-        amount_from = amount_from if amount_from > 0 else amount_from_alt
+        amount_from = amount_to * fpt
         pending[uid] = PendingExpense(int(trip["id"]), amount_to, amount_from)
         kb = types.InlineKeyboardMarkup()
         kb.row(
